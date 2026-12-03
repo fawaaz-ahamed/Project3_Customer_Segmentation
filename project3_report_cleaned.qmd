@@ -1,0 +1,3284 @@
+---
+title: "Project 3: Customer Segmentation, Retention Modeling, and Marketing Allocation"
+author: "Fawaaz Ahamed"
+format:
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+<style>
+.table {
+  font-size: 0.92rem;
+}
+
+.table th {
+  background-color: #2c3e50;
+  color: white;
+  vertical-align: top;
+}
+
+.table td {
+  vertical-align: top;
+  white-space: normal;
+  word-break: normal;
+}
+</style>
+
+# Executive summary
+
+This project analyzes customer purchasing behavior to identify meaningful household segments, predict future return behavior, and recommend how a fixed \$1,000,000 marketing budget should be allocated. The transaction sample contains 75,000 purchase records. After separating the data into a January–September feature period and an October–December holdout period, 2,328 households were eligible for analysis. Of these households, 1,996 returned during the holdout period, producing an overall return rate of 85.7%.
+
+## Main findings
+
+- **PCA:** Three principal components explained 81.8% of the variation in customer behavior. PC1 primarily represented overall customer engagement and value because spending, frequency, product diversity, and category breadth loaded positively on it. PC2 mainly contrasted average basket size with coupon-oriented behavior.
+
+- **Customer segmentation:** A four-cluster k-means solution provided the most useful balance between statistical separation, stability, cluster size, and business actionability.
+
+- **Core Loyal Customers:** This was the largest segment, containing 929 households, or 39.9% of the customer base. These households had recent and frequent purchasing behavior, broad product engagement, and a 95.2% return rate.
+
+- **Promotion-Driven Loyal Customers:** This segment contained 348 households, or 14.9% of the customer base. It had the highest median feature-period spending at approximately \$109, a 96.8% return rate, and coupon usage among all households in the segment. These customers appear highly engaged but responsive to promotions.
+
+- **Occasional Higher-Basket Customers:** This segment contained 422 households, or 18.1% of the customer base. It had the highest median basket size at approximately \$7.27 but lower purchase frequency and a 78.0% return rate, suggesting meaningful growth potential.
+
+- **Low-Engagement At-Risk Customers:** This segment contained 629 households, or 27.0% of the customer base. It had the lowest median spending at approximately \$9.65, the lowest purchase frequency, and the lowest return rate at 70.9%.
+
+- **Return prediction:** The original behavioral-feature logistic model produced the highest ROC-AUC at 0.839, but it also showed severe multicollinearity. The PCA model performed nearly as well with a ROC-AUC of 0.833 while avoiding this multicollinearity, so it was selected as the more stable model for ranking customer return probabilities. Its average predicted return probability was 85.6%, closely matching the observed return rate of 85.7%.
+
+## Marketing recommendation
+
+The proposed allocation intentionally gives the largest share of the budget to customers with room to grow rather than automatically prioritizing households with the highest predicted return probabilities:
+
+| Segment | Allocation | Reason |
+|----|----|----|
+| Occasional Higher-Basket Customers | \$400,000 | Increase purchase frequency through reminders, cross-selling, and targeted incentives |
+| Low-Engagement At-Risk Customers | \$150,000 | Use inexpensive reactivation messages while limiting costly outreach |
+| Promotion-Driven Loyal Customers | \$200,000 | Test targeted coupons and personalized promotions |
+| Core Loyal Customers | \$250,000 | Protect profitable relationships through recognition and relevant communication |
+| **Total** | **\$1,000,000** |  |
+
+This allocation recognizes that a high probability of returning does not necessarily mean that a customer needs expensive marketing. Core Loyal and Promotion-Driven customers are already highly likely to return, so the company should protect those relationships without unnecessarily subsidizing purchases. The Occasional Higher-Basket segment receives the largest allocation because it combines meaningful customer value with room to increase engagement.
+
+The proposed campaign should be evaluated using incremental spending, incremental purchases, profit after marketing costs, and return on marketing investment. Within each segment, customers should be randomly assigned to treatment and control groups so that the company can determine whether marketing caused additional purchases rather than merely reaching customers who would have purchased anyway. Because demographic information was available for only 801 households, the primary segment interpretations rely on transaction behavior rather than demographics.
+
+# Project setup and data validation
+
+Before performing the analysis, we will load the required packages and verify the structure and quality of the data.
+
+```{r}
+#| label: setup-validation
+#| message: false
+#| warning: false
+
+library(completejourney)
+library(tidyverse)
+library(tidymodels)
+library(factoextra)
+library(knitr)
+
+set.seed(6424)
+
+data(demographics)
+data(transactions_sample)
+data(products)
+
+render_table <- function(data, caption = NULL, digits = 2) {
+  knitr::kable(
+    data,
+    format = "html",
+    caption = caption,
+    digits = digits,
+    escape = TRUE,
+    table.attr = 'class="table table-striped table-hover table-sm"'
+  )
+}
+
+demographics <- demographics %>%
+  mutate(household_id = str_trim(as.character(household_id)))
+
+transactions_sample <- transactions_sample %>%
+  mutate(
+    household_id = str_trim(as.character(household_id)),
+    product_id = str_trim(as.character(product_id))
+  )
+
+products <- products %>%
+  mutate(product_id = str_trim(as.character(product_id)))
+
+dataset_summary <- tibble(
+  dataset = c("demographics", "transactions_sample", "products"),
+  rows = c(
+    nrow(demographics),
+    nrow(transactions_sample),
+    nrow(products)
+  ),
+  columns = c(
+    ncol(demographics),
+    ncol(transactions_sample),
+    ncol(products)
+  )
+)
+
+render_table(
+  dataset_summary,
+  caption = "Summary of the Complete Journey datasets",
+  digits = 0
+)
+```
+
+```{r}
+#| label: data-structure-check
+#| message: false
+#| warning: false
+#| include: false
+
+glimpse(demographics)
+glimpse(transactions_sample)
+glimpse(products)
+```
+
+```{r}
+#| label: data-quality-check
+#| message: false
+#| warning: false
+
+data_quality_summary <- tibble(
+  check = c(
+    "Transaction rows",
+    "Transaction households",
+    "Unique transaction products",
+    "Transaction date range",
+    "Transaction week range",
+    "Missing transaction household IDs",
+    "Missing transaction product IDs",
+    "Missing transaction weeks",
+    "Missing transaction timestamps",
+    "Duplicate demographic households",
+    "Missing demographic household IDs",
+    "Duplicate product IDs",
+    "Missing product IDs"
+  ),
+  result = c(
+    scales::comma(nrow(transactions_sample)),
+    scales::comma(n_distinct(transactions_sample$household_id)),
+    scales::comma(n_distinct(transactions_sample$product_id)),
+    paste(
+      min(as.Date(transactions_sample$transaction_timestamp)),
+      "to",
+      max(as.Date(transactions_sample$transaction_timestamp))
+    ),
+    paste(
+      min(transactions_sample$week, na.rm = TRUE),
+      "to",
+      max(transactions_sample$week, na.rm = TRUE)
+    ),
+    sum(is.na(transactions_sample$household_id)),
+    sum(is.na(transactions_sample$product_id)),
+    sum(is.na(transactions_sample$week)),
+    sum(is.na(transactions_sample$transaction_timestamp)),
+    nrow(demographics) - n_distinct(demographics$household_id),
+    sum(is.na(demographics$household_id)),
+    nrow(products) - n_distinct(products$product_id),
+    sum(is.na(products$product_id))
+  )
+)
+
+render_table(
+  data_quality_summary,
+  caption = "Data quality validation summary"
+)
+```
+
+```{r}
+#| label: join-key-check
+#| message: false
+#| warning: false
+
+household_join_check <- transactions_sample %>%
+  distinct(household_id) %>%
+  left_join(
+    demographics %>%
+      distinct(household_id) %>%
+      mutate(has_demographics = TRUE),
+    by = "household_id"
+  ) %>%
+  summarise(
+    transaction_households = n(),
+    matched_households = sum(has_demographics %in% TRUE),
+    household_match_rate = mean(has_demographics %in% TRUE)
+  )
+
+transaction_row_join_check <- transactions_sample %>%
+  left_join(
+    demographics %>%
+      distinct(household_id) %>%
+      mutate(has_demographics = TRUE),
+    by = "household_id"
+  ) %>%
+  summarise(
+    transaction_rows = n(),
+    transaction_rows_with_demographics =
+      sum(has_demographics %in% TRUE),
+    transaction_row_match_rate =
+      mean(has_demographics %in% TRUE)
+  )
+
+product_join_check <- transactions_sample %>%
+  distinct(product_id) %>%
+  left_join(
+    products %>%
+      distinct(product_id) %>%
+      mutate(has_product = TRUE),
+    by = "product_id"
+  ) %>%
+  summarise(
+    transaction_products = n(),
+    matched_product_ids = sum(has_product %in% TRUE),
+    product_match_rate = mean(has_product %in% TRUE)
+  )
+
+render_table(
+  tibble(
+    validation = c(
+      "Household match rate",
+      "Transaction-row demographic match rate",
+      "Product metadata match rate"
+    ),
+    result = scales::percent(
+      c(
+        household_join_check$household_match_rate,
+        transaction_row_join_check$transaction_row_match_rate,
+        product_join_check$product_match_rate
+      ),
+      accuracy = 0.01
+    )
+  ),
+  caption = "Key data-join validation results"
+)
+```
+
+```{r}
+#| label: household-overlap-diagnostic
+#| message: false
+#| warning: false
+#| include: false
+
+overlapping_household_ids <- intersect(
+  unique(transactions_sample$household_id),
+  unique(demographics$household_id)
+)
+
+tibble(
+  overlapping_household_ids = length(overlapping_household_ids),
+  example_ids = paste(
+    head(overlapping_household_ids, 10),
+    collapse = ", "
+  )
+)
+```
+
+# Part 1: Business question and time-based outcome
+
+The unit of analysis for this project is one household. We use transaction behavior from the first nine months of 2017 to create customer features, then use the final three months to determine whether each household returned.
+
+| Element | Definition |
+|------------------------------------|------------------------------------|
+| Unit of analysis | One household |
+| Feature period | January 1, 2017–September 30, 2017 |
+| Holdout period | October 1, 2017–December 31, 2017 |
+| Outcome | Whether the household made at least one purchase during the holdout period |
+
+```{r}
+#| label: create-analysis-periods
+#| message: false
+#| warning: false
+
+feature_start <- as.Date("2017-01-01")
+feature_end <- as.Date("2017-09-30")
+
+holdout_start <- as.Date("2017-10-01")
+holdout_end <- as.Date("2017-12-31")
+
+transactions_sample <- transactions_sample %>%
+  mutate(
+    transaction_date = as.Date(transaction_timestamp)
+  )
+
+feature_transactions <- transactions_sample %>%
+  filter(
+    transaction_date >= feature_start,
+    transaction_date <= feature_end
+  )
+
+holdout_transactions <- transactions_sample %>%
+  filter(
+    transaction_date >= holdout_start,
+    transaction_date <= holdout_end
+  )
+```
+
+```{r}
+#| label: validate-analysis-periods
+#| message: false
+#| warning: false
+
+period_summary <- tibble(
+  period = c("Feature period", "Holdout period"),
+  start_date = c(
+    min(feature_transactions$transaction_date),
+    min(holdout_transactions$transaction_date)
+  ),
+  end_date = c(
+    max(feature_transactions$transaction_date),
+    max(holdout_transactions$transaction_date)
+  ),
+  transaction_rows = c(
+    nrow(feature_transactions),
+    nrow(holdout_transactions)
+  ),
+  households = c(
+    n_distinct(feature_transactions$household_id),
+    n_distinct(holdout_transactions$household_id)
+  ),
+  baskets = c(
+    n_distinct(feature_transactions$basket_id),
+    n_distinct(holdout_transactions$basket_id)
+  )
+)
+
+period_summary %>%
+  transmute(
+    period,
+    start_date = format(start_date, "%b %d, %Y"),
+    end_date = format(end_date, "%b %d, %Y"),
+    transaction_rows = scales::comma(transaction_rows),
+    households = scales::comma(households),
+    baskets = scales::comma(baskets)
+  ) %>%
+  render_table(
+    caption = "Transactions used in the feature and holdout periods"
+  )
+```
+
+```{r}
+#| label: check-outside-period-data
+#| message: false
+#| warning: false
+#| include: false
+
+outside_analysis_window <- transactions_sample %>%
+  filter(
+    transaction_date < feature_start |
+      transaction_date > holdout_end
+  )
+
+tibble(
+  rows_outside_analysis_window = nrow(outside_analysis_window),
+  households_outside_analysis_window =
+    n_distinct(outside_analysis_window$household_id)
+)
+
+outside_analysis_window %>%
+  count(transaction_date)
+```
+
+```{r}
+#| label: define-retention-outcome
+#| message: false
+#| warning: false
+
+feature_households <- feature_transactions %>%
+  distinct(household_id)
+
+holdout_households <- holdout_transactions %>%
+  distinct(household_id)
+
+customer_outcomes <- feature_households %>%
+  mutate(
+    retained = as.integer(
+      household_id %in% holdout_households$household_id
+    )
+  )
+
+outcome_summary <- customer_outcomes %>%
+  summarise(
+    eligible_households = n(),
+    returned_households = sum(retained),
+    non_returned_households = sum(retained == 0),
+    overall_return_rate = mean(retained)
+  ) %>%
+  mutate(
+    overall_return_rate =
+      round(overall_return_rate, 3)
+  )
+
+outcome_summary %>%
+  transmute(
+    eligible_households = scales::comma(eligible_households),
+    returned_households = scales::comma(returned_households),
+    non_returned_households = scales::comma(non_returned_households),
+    overall_return_rate = scales::percent(
+      overall_return_rate,
+      accuracy = 0.1
+    )
+  ) %>%
+  render_table(
+    caption = "Holdout-period retention outcome"
+  )
+```
+
+# Part 2: Build the customer-level data set
+
+The transaction data contains one row per purchased product. For the analysis, we need one row per household. We will summarize each household's behavior during the feature period and then attach demographic information and the retention outcome.
+
+## 2.1 Add product information
+
+```{r}
+#| label: enrich-feature-transactions
+#| message: false
+#| warning: false
+
+products_for_join <- products %>%
+  mutate(product_metadata_found = TRUE)
+
+feature_transactions_joined <- feature_transactions %>%
+  left_join(products_for_join, by = "product_id") %>%
+  mutate(
+    department = replace_na(as.character(department), "Unknown"),
+    product_category = replace_na(product_category, "Unknown"),
+    product_type = replace_na(product_type, "Unknown"),
+    manufacturer_id = replace_na(manufacturer_id, "Unknown"),
+    brand = replace_na(as.character(brand), "Unknown")
+  )
+```
+
+```{r}
+#| label: validate-product-enrichment
+#| message: false
+#| warning: false
+
+product_enrichment_check <- tibble(
+  rows_before_join = nrow(feature_transactions),
+  rows_after_join = nrow(feature_transactions_joined),
+  rows_without_product_metadata =
+    sum(is.na(feature_transactions_joined$product_metadata_found)),
+  unmatched_product_ids =
+    n_distinct(
+      feature_transactions_joined$product_id[
+        is.na(feature_transactions_joined$product_metadata_found)
+      ]
+    )
+)
+
+product_enrichment_check %>%
+  transmute(
+    `Rows before join` = scales::comma(rows_before_join),
+    `Rows after join` = scales::comma(rows_after_join),
+    `Rows without product metadata` = scales::comma(rows_without_product_metadata),
+    `Unmatched product IDs` = scales::comma(unmatched_product_ids)
+  ) %>%
+  render_table(
+    caption = "Product metadata join validation"
+  )
+```
+
+## 2.2 Calculate basket-level features
+
+```{r}
+#| label: create-basket-features
+#| message: false
+#| warning: false
+
+feature_baskets <- feature_transactions_joined %>%
+  group_by(household_id, basket_id) %>%
+  summarise(
+    basket_date = max(transaction_date),
+    basket_total = sum(sales_value, na.rm = TRUE),
+    basket_quantity = sum(quantity, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+basket_summary <- feature_baskets %>%
+  group_by(household_id) %>%
+  summarise(
+    avg_basket = mean(basket_total, na.rm = TRUE),
+    median_basket = median(basket_total, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+## 2.3 Calculate household behavioral features
+
+```{r}
+#| label: create-behavior-features
+#| message: false
+#| warning: false
+
+behavior_features <- feature_transactions_joined %>%
+  group_by(household_id) %>%
+  summarise(
+    last_purchase_date = max(transaction_date),
+    recency = as.numeric(feature_end - last_purchase_date),
+    frequency = n_distinct(basket_id),
+    monetary = sum(sales_value, na.rm = TRUE),
+    total_quantity = sum(quantity, na.rm = TRUE),
+    product_diversity = n_distinct(product_id),
+    category_count = n_distinct(product_category),
+    department_count = n_distinct(department),
+    brand_count = n_distinct(brand),
+    coupon_use_count = sum(
+      coupon_disc != 0 | coupon_match_disc != 0,
+      na.rm = TRUE
+    ),
+    retail_discount_total = sum(retail_disc, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  left_join(basket_summary, by = "household_id")
+```
+
+## 2.4 Prepare demographic features
+
+```{r}
+#| label: prepare-demographic-features
+#| message: false
+#| warning: false
+
+demographic_features <- demographics %>%
+  mutate(
+    age = as.character(age),
+    income = as.character(income),
+    home_ownership = as.character(home_ownership),
+    marital_status = as.character(marital_status),
+    household_size = as.character(household_size),
+    household_comp = as.character(household_comp),
+    kids_count = as.character(kids_count)
+  ) %>%
+  mutate(
+    family_size_numeric = case_when(
+      household_size == "5+" ~ 5,
+      household_size %in% c("1", "2", "3", "4") ~
+        as.numeric(household_size),
+      TRUE ~ NA_real_
+    ),
+    kids_count_numeric = case_when(
+      kids_count == "3+" ~ 3,
+      kids_count %in% c("0", "1", "2") ~
+        as.numeric(kids_count),
+      TRUE ~ NA_real_
+    ),
+    has_demographics = TRUE
+  ) %>%
+  select(
+    household_id,
+    age,
+    income,
+    home_ownership,
+    marital_status,
+    household_size,
+    household_comp,
+    kids_count,
+    family_size_numeric,
+    kids_count_numeric,
+    has_demographics
+  )
+```
+
+## 2.5 Combine the customer-level data set
+
+```{r}
+#| label: create-customer-features
+#| message: false
+#| warning: false
+#| include: false
+
+customer_features <- behavior_features %>%
+  left_join(demographic_features, by = "household_id") %>%
+  left_join(customer_outcomes, by = "household_id") %>%
+  mutate(
+    has_demographics = replace_na(has_demographics, FALSE),
+    age = replace_na(age, "Unknown"),
+    income = replace_na(income, "Unknown"),
+    home_ownership = replace_na(home_ownership, "Unknown"),
+    marital_status = replace_na(marital_status, "Unknown"),
+    household_size = replace_na(household_size, "Unknown"),
+    household_comp = replace_na(household_comp, "Unknown"),
+    kids_count = replace_na(kids_count, "Unknown")
+  )
+
+customer_features %>%
+  select(
+    household_id,
+    recency,
+    frequency,
+    monetary,
+    avg_basket,
+    product_diversity,
+    category_count,
+    department_count,
+    family_size_numeric,
+    retained
+  ) %>%
+  slice_head(n = 10) %>%
+  print(width = Inf)
+```
+
+## 2.6 Validate the customer-level data set
+
+```{r}
+#| label: validate-customer-features
+#| message: false
+#| warning: false
+
+customer_feature_validation <- customer_features %>%
+  summarise(
+    rows = n(),
+    unique_households = n_distinct(household_id),
+    duplicate_rows = n() - n_distinct(household_id),
+    missing_retained = sum(is.na(retained)),
+    missing_recency = sum(is.na(recency)),
+    missing_frequency = sum(is.na(frequency)),
+    missing_monetary = sum(is.na(monetary)),
+    households_with_demographics = sum(has_demographics),
+    households_without_demographics = sum(!has_demographics),
+    minimum_recency = min(recency, na.rm = TRUE),
+    maximum_recency = max(recency, na.rm = TRUE),
+    minimum_frequency = min(frequency, na.rm = TRUE),
+    minimum_monetary = min(monetary, na.rm = TRUE)
+  )
+
+render_table(
+  tibble(
+    check = c(
+      "Customer rows",
+      "Unique households",
+      "Duplicate rows",
+      "Missing retention outcomes",
+      "Missing recency values",
+      "Missing frequency values",
+      "Missing monetary values",
+      "Households with demographics",
+      "Households without demographics",
+      "Minimum recency (days)",
+      "Maximum recency (days)",
+      "Minimum frequency",
+      "Minimum monetary value"
+    ),
+    result = c(
+      scales::comma(customer_feature_validation$rows),
+      scales::comma(customer_feature_validation$unique_households),
+      scales::comma(customer_feature_validation$duplicate_rows),
+      scales::comma(customer_feature_validation$missing_retained),
+      scales::comma(customer_feature_validation$missing_recency),
+      scales::comma(customer_feature_validation$missing_frequency),
+      scales::comma(customer_feature_validation$missing_monetary),
+      scales::comma(customer_feature_validation$households_with_demographics),
+      scales::comma(customer_feature_validation$households_without_demographics),
+      scales::number(customer_feature_validation$minimum_recency, accuracy = 1),
+      scales::number(customer_feature_validation$maximum_recency, accuracy = 1),
+      scales::number(customer_feature_validation$minimum_frequency, accuracy = 1),
+      scales::dollar(customer_feature_validation$minimum_monetary, accuracy = 0.01)
+    )
+  ),
+  caption = "Customer-level data validation"
+)
+```
+
+```{r}
+#| label: feature-sanity-check
+#| message: false
+#| warning: false
+
+feature_sanity_check <- customer_features %>%
+  summarise(
+    nonpositive_frequency = sum(frequency <= 0, na.rm = TRUE),
+    negative_monetary_values = sum(monetary < 0, na.rm = TRUE),
+    negative_recency_values = sum(recency < 0, na.rm = TRUE),
+    households_with_missing_basket_average =
+      sum(is.na(avg_basket))
+  )
+
+render_table(
+  tibble(
+    check = c(
+      "Households with nonpositive frequency",
+      "Households with negative monetary values",
+      "Households with negative recency values",
+      "Households with missing average basket"
+    ),
+    result = c(
+      scales::comma(feature_sanity_check$nonpositive_frequency),
+      scales::comma(feature_sanity_check$negative_monetary_values),
+      scales::comma(feature_sanity_check$negative_recency_values),
+      scales::comma(feature_sanity_check$households_with_missing_basket_average)
+    )
+  ),
+  caption = "Feature sanity checks"
+)
+```
+
+# Part 3: Principal component analysis
+
+The behavioral variables measure different aspects of customer activity and may be highly correlated. For example, customers who purchase frequently may also spend more, buy more products, and visit more departments.
+
+We will use PCA to summarize these correlated behaviors into a smaller number of customer-behavior dimensions. The retention outcome is intentionally excluded from PCA because it represents future holdout-period information and must not be used when discovering customer structure.
+
+Because several customer variables are right-skewed, we will use a `log1p()` transformation before standardizing them. This reduces the influence of extremely large values while preserving zero values.
+
+## 3.1 Prepare PCA variables
+
+```{r}
+#| label: prepare-pca-data
+#| message: false
+#| warning: false
+#| include: false
+
+pca_variables <- c(
+  "recency",
+  "frequency",
+  "monetary",
+  "avg_basket",
+  "total_quantity",
+  "product_diversity",
+  "category_count",
+  "department_count",
+  "brand_count",
+  "coupon_use_count",
+  "retail_discount_total"
+)
+
+pca_input <- customer_features %>%
+  select(all_of(pca_variables)) %>%
+  mutate(
+    across(
+      everything(),
+      ~ log1p(pmax(.x, 0))
+    )
+  )
+
+pca_input %>%
+  slice_head(n = 10) %>%
+  print(width = Inf)
+```
+
+## 3.2 Validate the PCA input
+
+```{r}
+#| label: validate-pca-input
+#| message: false
+#| warning: false
+
+pca_input_validation <- pca_input %>%
+  summarise(
+    observations = n(),
+    variables = ncol(pca_input),
+    missing_values = sum(is.na(across(everything()))),
+    nonfinite_values = sum(
+      !is.finite(as.matrix(pca_input))
+    )
+  )
+
+render_table(
+  tibble(
+    check = c(
+      "Observations",
+      "Input variables",
+      "Missing values",
+      "Nonfinite values"
+    ),
+    result = c(
+      scales::comma(pca_input_validation$observations),
+      scales::comma(pca_input_validation$variables),
+      scales::comma(pca_input_validation$missing_values),
+      scales::comma(pca_input_validation$nonfinite_values)
+    )
+  ),
+  caption = "PCA input validation"
+)
+```
+
+## 3.3 Fit the PCA
+
+```{r}
+#| label: fit-pca
+#| message: false
+#| warning: false
+#| include: false
+
+pca_fit <- prcomp(
+  pca_input,
+  center = TRUE,
+  scale. = TRUE
+)
+
+pca_scores <- as_tibble(pca_fit$x) %>%
+  bind_cols(
+    customer_features %>%
+      select(household_id, retained)
+  )
+
+pca_scores %>%
+  slice_head(n = 10) %>%
+  print(width = Inf)
+```
+
+## 3.4 Explained variance
+
+```{r}
+#| label: pca-explained-variance
+#| message: false
+#| warning: false
+
+pca_variance <- tibble(
+  component_number = seq_along(pca_fit$sdev),
+  component = paste0(
+    "PC",
+    seq_along(pca_fit$sdev)
+  ),
+  standard_deviation = pca_fit$sdev,
+  variance_explained =
+    pca_fit$sdev^2 / sum(pca_fit$sdev^2)
+) %>%
+  mutate(
+    cumulative_variance =
+      cumsum(variance_explained),
+    variance_percent =
+      variance_explained * 100,
+    cumulative_percent =
+      cumulative_variance * 100
+  )
+
+pca_variance %>%
+  transmute(
+    Component = component,
+    `Standard deviation` = round(standard_deviation, 2),
+    `Variance explained` = scales::percent(
+      variance_explained,
+      accuracy = 0.1
+    ),
+    `Cumulative variance` = scales::percent(
+      cumulative_variance,
+      accuracy = 0.1
+    )
+  ) %>%
+  render_table(
+    caption = "PCA explained variance"
+  )
+```
+
+## 3.5 Scree plot and cumulative explained variance
+
+```{r}
+#| label: pca-variance-plot
+#| fig-cap: "PCA variance explained by each principal component and cumulatively."
+#| fig-width: 8
+#| fig-height: 5
+#| out-width: 90%
+#| message: false
+#| warning: false
+
+ggplot(
+  pca_variance,
+  aes(x = component_number)
+) +
+  geom_col(
+    aes(y = variance_explained),
+    fill = "#2C7FB8"
+  ) +
+  geom_line(
+    aes(
+      y = cumulative_variance,
+      group = 1
+    ),
+    color = "#D95F0E",
+    linewidth = 1
+  ) +
+  geom_point(
+    aes(y = cumulative_variance),
+    color = "#D95F0E",
+    size = 2
+  ) +
+  scale_x_continuous(
+    breaks = pca_variance$component_number
+  ) +
+  scale_y_continuous(
+    labels = scales::percent_format(accuracy = 1),
+    limits = c(0, 1)
+  ) +
+  labs(
+    x = "Principal component",
+    y = "Proportion of variance",
+    title = "PCA explained variance",
+    subtitle = "Bars show individual variance; the line shows cumulative variance"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## 3.6 PCA loadings
+
+The loadings show how strongly each original behavioral variable contributes to each principal component. Larger absolute loadings indicate variables that contribute more strongly to that component.
+
+```{r}
+#| label: pca-loadings
+#| message: false
+#| warning: false
+
+pca_loadings <- as_tibble(
+  pca_fit$rotation,
+  rownames = "feature"
+)
+
+pca_loadings_pc1 <- pca_loadings %>%
+  select(feature, PC1) %>%
+  mutate(
+    absolute_loading = abs(PC1)
+  ) %>%
+  arrange(desc(absolute_loading)) %>%
+  select(feature, PC1)
+
+pca_loadings_pc2 <- pca_loadings %>%
+  select(feature, PC2) %>%
+  mutate(
+    absolute_loading = abs(PC2)
+  ) %>%
+  arrange(desc(absolute_loading)) %>%
+  select(feature, PC2)
+
+pca_loadings_pc3 <- pca_loadings %>%
+  select(feature, PC3) %>%
+  mutate(
+    absolute_loading = abs(PC3)
+  ) %>%
+  arrange(desc(absolute_loading)) %>%
+  select(feature, PC3)
+
+pca_loadings %>%
+  arrange(desc(abs(PC1))) %>%
+  mutate(
+    across(
+      c(PC1, PC2, PC3),
+      ~ round(.x, 3)
+    )
+  ) %>%
+  render_table(
+    caption = "PCA loadings for the first three components"
+  )
+```
+
+PC1 is the clearest overall engagement and value dimension: product diversity, category count, monetary value, frequency, and department breadth all have positive loadings, while recency has a negative loading. This means that customers with higher PC1 scores generally purchase more often, spend more, shop across a broader range of products, and have purchased more recently.
+
+PC2 is dominated by average basket size, with a large negative loading, and coupon use, with a positive loading. It therefore represents a contrast between larger-basket purchasing and more promotion-oriented purchasing. The sign of a principal component is arbitrary; the important evidence is the relative direction and magnitude of the loadings.
+
+PC3 explains a smaller but still useful share of variation. It is retained because the first three components together explain 81.8% of total variation, which exceeds the 80% target used for clustering. Its strongest contributors are shown in the loading table and plot, but PC3 is treated as a secondary behavioral dimension rather than given a stronger business label than the data can support.
+
+## 3.7 Clean top-loading plot
+
+Rather than displaying every loading at once, this plot shows the five strongest variables for each of the first three principal components.
+
+```{r}
+#| label: pca-loading-plot
+#| fig-cap: "The five strongest PCA loadings for the first three principal components."
+#| fig-width: 8
+#| fig-height: 8
+#| out-width: 90%
+#| message: false
+#| warning: false
+
+pca_loadings_top3 <- pca_loadings %>%
+  select(feature, PC1, PC2, PC3) %>%
+  pivot_longer(
+    cols = c(PC1, PC2, PC3),
+    names_to = "component",
+    values_to = "loading"
+  ) %>%
+  group_by(component) %>%
+  mutate(
+    absolute_loading = abs(loading)
+  ) %>%
+  slice_max(
+    order_by = absolute_loading,
+    n = 5,
+    with_ties = FALSE
+  ) %>%
+  ungroup() %>%
+  mutate(
+    direction = if_else(
+      loading >= 0,
+      "Positive",
+      "Negative"
+    ),
+    feature_component = paste(
+      feature,
+      component,
+      sep = "___"
+    )
+  )
+
+ggplot(
+  pca_loadings_top3,
+  aes(
+    x = loading,
+    y = fct_reorder(
+      feature_component,
+      absolute_loading
+    ),
+    fill = direction
+  )
+) +
+  geom_col(
+    width = 0.65
+  ) +
+  geom_vline(
+    xintercept = 0,
+    color = "gray35",
+    linewidth = 0.5
+  ) +
+  geom_text(
+    aes(
+      label = sprintf("%.2f", loading),
+      hjust = if_else(
+        loading >= 0,
+        -0.15,
+        1.15
+      )
+    ),
+    size = 3.5
+  ) +
+  facet_wrap(
+    ~ component,
+    ncol = 1,
+    scales = "free_y"
+  ) +
+  scale_y_discrete(
+    labels = function(x) {
+      sub("___.*$", "", x)
+    }
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Positive" = "#B2182B",
+      "Negative" = "#2166AC"
+    )
+  ) +
+  scale_x_continuous(
+    expand = expansion(mult = c(0.15, 0.15))
+  ) +
+  labs(
+    x = "Loading",
+    y = "Behavioral variable",
+    fill = "Direction",
+    title = "Strongest PCA loadings by component",
+    subtitle = "Only the five variables with the largest absolute loadings are shown"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = "top",
+    strip.text = element_text(face = "bold")
+  )
+```
+
+## 3.8 Select PCA components for later clustering
+
+```{r}
+#| label: select-pca-components
+#| message: false
+#| warning: false
+
+n_components_80 <- min(
+  which(
+    pca_variance$cumulative_variance >= 0.80
+  )
+)
+
+pca_scores_for_clustering <- pca_scores %>%
+  select(
+    household_id,
+    all_of(
+      paste0(
+        "PC",
+        seq_len(n_components_80)
+      )
+    )
+  )
+
+pca_validation <- tibble(
+  observations = nrow(pca_input),
+  input_variables = ncol(pca_input),
+  total_components = ncol(pca_fit$x),
+  total_variance_explained =
+    sum(pca_variance$variance_explained),
+  components_for_80_percent =
+    n_components_80
+) %>%
+  mutate(
+    total_variance_explained =
+      round(total_variance_explained, 3)
+  )
+
+pca_validation_display <- tibble(
+  check = c(
+    "Observations",
+    "Input variables",
+    "Total components",
+    "Total variance explained",
+    "Components needed for 80% variance"
+  ),
+  result = c(
+    scales::comma(pca_validation$observations),
+    scales::comma(pca_validation$input_variables),
+    scales::comma(pca_validation$total_components),
+    scales::percent(
+      pca_validation$total_variance_explained,
+      accuracy = 0.1
+    ),
+    scales::comma(pca_validation$components_for_80_percent)
+  )
+)
+
+render_table(
+  pca_validation_display,
+  caption = "PCA component-selection validation"
+)
+```
+
+# Part 4: K-means clustering and selection of the number of clusters
+
+PCA summarizes customer behavior, but it does not directly assign customers to groups. K-means clustering will use the selected PCA scores to identify groups of households with similar behavior.
+
+We will compare values of `k` from 2 through 6. The final value of `k` will be selected using statistical diagnostics and business usefulness rather than one metric alone.
+
+## 4.1 Prepare the clustering data
+
+```{r}
+#| label: prepare-clustering-data
+#| message: false
+#| warning: false
+
+cluster_features <- pca_scores_for_clustering %>%
+  select(-household_id)
+
+cluster_matrix <- scale(cluster_features)
+
+cluster_distance <- dist(cluster_matrix)
+
+cluster_input_validation <- tibble(
+  observations = nrow(cluster_matrix),
+  variables = ncol(cluster_matrix),
+  missing_values = sum(is.na(cluster_matrix)),
+  nonfinite_values = sum(
+    !is.finite(cluster_matrix)
+  )
+)
+
+render_table(
+  tibble(
+    check = c(
+      "Observations",
+      "Variables",
+      "Missing values",
+      "Nonfinite values"
+    ),
+    result = c(
+      scales::comma(cluster_input_validation$observations),
+      scales::comma(cluster_input_validation$variables),
+      scales::comma(cluster_input_validation$missing_values),
+      scales::comma(cluster_input_validation$nonfinite_values)
+    )
+  ),
+  caption = "Clustering input validation"
+)
+```
+
+```{r}
+#| label: validate-clustering-standardization
+#| message: false
+#| warning: false
+#| include: false
+
+standardization_check <- tibble(
+  component = colnames(cluster_matrix),
+  mean_after_scaling =
+    colMeans(cluster_matrix),
+  standard_deviation_after_scaling =
+    apply(cluster_matrix, 2, sd)
+)
+
+standardization_check %>%
+  print(width = Inf)
+```
+
+## 4.2 Compare different values of `k`
+
+```{r}
+#| label: kmeans-diagnostics
+#| message: false
+#| warning: false
+
+k_values <- 2:6
+
+cluster_diagnostics <- purrr::map_dfr(
+  k_values,
+  function(k) {
+    set.seed(6424 + k)
+
+    fit <- kmeans(
+      cluster_matrix,
+      centers = k,
+      nstart = 50,
+      iter.max = 100
+    )
+
+    silhouette_values <- cluster::silhouette(
+      fit$cluster,
+      cluster_distance
+    )
+
+    cluster_counts <- tabulate(
+      fit$cluster,
+      nbins = k
+    )
+
+    tibble(
+      k = k,
+      total_withinss = fit$tot.withinss,
+      average_silhouette =
+        mean(silhouette_values[, "sil_width"]),
+      smallest_cluster =
+        min(cluster_counts),
+      largest_cluster =
+        max(cluster_counts),
+      smallest_cluster_percent =
+        min(cluster_counts) / sum(cluster_counts)
+    )
+  }
+)
+
+cluster_diagnostics %>%
+  transmute(
+    `Number of clusters (k)` = k,
+    `Total within-cluster sum of squares` = scales::comma(round(total_withinss, 1)),
+    `Average silhouette` = round(average_silhouette, 3),
+    `Smallest cluster` = scales::comma(smallest_cluster),
+    `Largest cluster` = scales::comma(largest_cluster),
+    `Smallest cluster share` = scales::percent(
+      smallest_cluster_percent,
+      accuracy = 0.1
+    )
+  ) %>%
+  render_table(
+    caption = "Candidate k-means solutions"
+  )
+```
+
+## 4.3 Elbow method
+
+```{r}
+#| label: elbow-plot
+#| fig-cap: "Total within-cluster sum of squares for different numbers of clusters."
+#| fig-width: 8
+#| fig-height: 5
+#| out-width: 90%
+#| message: false
+#| warning: false
+
+ggplot(
+  cluster_diagnostics,
+  aes(
+    x = k,
+    y = total_withinss
+  )
+) +
+  geom_line(
+    color = "#2C7FB8",
+    linewidth = 1
+  ) +
+  geom_point(
+    color = "#2C7FB8",
+    size = 3
+  ) +
+  scale_x_continuous(
+    breaks = k_values
+  ) +
+  scale_y_continuous(
+    labels = scales::comma
+  ) +
+  labs(
+    x = "Number of clusters",
+    y = "Total within-cluster sum of squares",
+    title = "Elbow method for selecting the number of clusters"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## 4.4 Silhouette comparison
+
+```{r}
+#| label: silhouette-plot
+#| fig-cap: "Average silhouette width for different numbers of clusters."
+#| fig-width: 8
+#| fig-height: 5
+#| out-width: 90%
+#| message: false
+#| warning: false
+
+ggplot(
+  cluster_diagnostics,
+  aes(
+    x = factor(k),
+    y = average_silhouette
+  )
+) +
+  geom_col(
+    fill = "#41AB5D",
+    width = 0.65
+  ) +
+  geom_text(
+    aes(
+      label = round(average_silhouette, 3)
+    ),
+    vjust = -0.4,
+    size = 4
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.08))
+  ) +
+  labs(
+    x = "Number of clusters",
+    y = "Average silhouette width",
+    title = "Silhouette comparison across cluster solutions"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## 4.5 Examine cluster sizes
+
+```{r}
+#| label: cluster-size-comparison
+#| message: false
+#| warning: false
+#| include: false
+
+cluster_size_results <- purrr::map_dfr(
+  k_values,
+  function(k) {
+    set.seed(6424 + k)
+
+    fit <- kmeans(
+      cluster_matrix,
+      centers = k,
+      nstart = 50,
+      iter.max = 100
+    )
+
+    cluster_counts <- tabulate(
+      fit$cluster,
+      nbins = k
+    )
+
+    tibble(
+      k = k,
+      cluster = seq_len(k),
+      customers = as.integer(cluster_counts)
+    ) %>%
+      mutate(
+        percent_of_customers =
+          customers / sum(customers)
+      )
+  }
+)
+
+cluster_size_results %>%
+  print(width = Inf)
+```
+
+```{r}
+#| label: cluster-size-plot
+#| fig-cap: "Cluster sizes for different values of k."
+#| fig-width: 8
+#| fig-height: 5
+#| out-width: 90%
+#| message: false
+#| warning: false
+
+ggplot(
+  cluster_size_results,
+  aes(
+    x = factor(k),
+    y = customers,
+    fill = factor(cluster)
+  )
+) +
+  geom_col(
+    position = "dodge"
+  ) +
+  scale_y_continuous(
+    labels = scales::comma
+  ) +
+  labs(
+    x = "Number of clusters",
+    y = "Number of households",
+    fill = "Cluster",
+    title = "Cluster sizes across candidate solutions"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## 4.6 Evaluate stability across random starts
+
+The cluster labels can change between runs even when the underlying grouping is similar. We will compare solutions using the adjusted Rand index. Values closer to 1 indicate more stable cluster assignments.
+
+```{r}
+#| label: define-ari-function
+#| message: false
+#| warning: false
+
+adjusted_rand_index <- function(x, y) {
+  contingency_table <- table(x, y)
+
+  choose_two <- function(values) {
+    sum(values * (values - 1) / 2)
+  }
+
+  n <- sum(contingency_table)
+
+  if (n < 2) {
+    return(NA_real_)
+  }
+
+  agreements <- choose_two(
+    as.vector(contingency_table)
+  )
+
+  row_total_pairs <- choose_two(
+    rowSums(contingency_table)
+  )
+
+  column_total_pairs <- choose_two(
+    colSums(contingency_table)
+  )
+
+  total_pairs <- choose(n, 2)
+
+  expected_agreements <-
+    row_total_pairs *
+    column_total_pairs /
+    total_pairs
+
+  maximum_agreements <-
+    (row_total_pairs + column_total_pairs) / 2
+
+  if (maximum_agreements == expected_agreements) {
+    return(1)
+  }
+
+  (
+    agreements - expected_agreements
+  ) / (
+    maximum_agreements - expected_agreements
+  )
+}
+```
+
+```{r}
+#| label: cluster-stability
+#| message: false
+#| warning: false
+
+stability_results <- purrr::map_dfr(
+  k_values,
+  function(k) {
+    assignments <- purrr::map(
+      1:5,
+      function(run_number) {
+        set.seed(
+          6424 + (k * 100) + run_number
+        )
+
+        kmeans(
+          cluster_matrix,
+          centers = k,
+          nstart = 1,
+          iter.max = 100
+        )$cluster
+      }
+    )
+
+    pairwise_ari <- combn(
+      seq_along(assignments),
+      2,
+      function(pair) {
+        adjusted_rand_index(
+          assignments[[pair[1]]],
+          assignments[[pair[2]]]
+        )
+      }
+    )
+
+    tibble(
+      k = k,
+      mean_adjusted_rand_index =
+        mean(pairwise_ari),
+      minimum_adjusted_rand_index =
+        min(pairwise_ari),
+      maximum_adjusted_rand_index =
+        max(pairwise_ari)
+    )
+  }
+)
+
+stability_results %>%
+  transmute(
+    `Number of clusters (k)` = k,
+    `Mean adjusted Rand index` = round(mean_adjusted_rand_index, 3),
+    `Minimum adjusted Rand index` = round(minimum_adjusted_rand_index, 3),
+    `Maximum adjusted Rand index` = round(maximum_adjusted_rand_index, 3)
+  ) %>%
+  render_table(
+    caption = "Clustering stability across random starts"
+  )
+```
+
+```{r}
+#| label: stability-plot
+#| fig-cap: "Average clustering stability across random starts."
+#| fig-width: 8
+#| fig-height: 5
+#| out-width: 90%
+#| message: false
+#| warning: false
+
+ggplot(
+  stability_results,
+  aes(
+    x = k,
+    y = mean_adjusted_rand_index
+  )
+) +
+  geom_line(
+    color = "#756BB1",
+    linewidth = 1
+  ) +
+  geom_point(
+    color = "#756BB1",
+    size = 3
+  ) +
+  scale_x_continuous(
+    breaks = k_values
+  ) +
+  scale_y_continuous(
+    limits = c(0, 1),
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(
+    x = "Number of clusters",
+    y = "Mean adjusted Rand index",
+    title = "Stability of clustering solutions across random starts"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+```
+
+# Part 5: Final clusters and customer profiles
+
+Based on the elbow method, silhouette scores, cluster sizes, and stability results, we select `k = 4`.
+
+The four-cluster solution has an average silhouette of 0.336, a mean adjusted Rand index of 0.779 across random starts, and a smallest cluster containing 14.9% of households. The five-cluster solution is slightly more stable (mean adjusted Rand index 0.796), but its silhouette is lower at 0.303. The six-cluster solution creates a much smaller 3.7% cluster. The two-cluster solution has the highest silhouette, but one cluster contains 83.5% of households and is too broad for differentiated marketing. Therefore, `k = 4` provides the most useful balance between separation, stability, cluster size, and business actionability. The clusters will initially remain labeled numerically; meaningful business segment names are created only after examining their behavioral profiles.
+
+## 5.1 Fit the final k-means model
+
+```{r}
+#| label: fit-final-kmeans
+#| message: false
+#| warning: false
+
+chosen_k <- 4
+
+set.seed(6424 + chosen_k)
+
+final_kmeans <- kmeans(
+  cluster_matrix,
+  centers = chosen_k,
+  nstart = 100,
+  iter.max = 100
+)
+
+final_silhouette <- cluster::silhouette(
+  final_kmeans$cluster,
+  cluster_distance
+)
+
+final_model_summary <- tibble(
+  chosen_k = chosen_k,
+  total_withinss = final_kmeans$tot.withinss,
+  average_silhouette =
+    mean(final_silhouette[, "sil_width"]),
+  minimum_cluster_size =
+    min(final_kmeans$size),
+  maximum_cluster_size =
+    max(final_kmeans$size)
+)
+
+final_model_summary %>%
+  transmute(
+    `Chosen k` = chosen_k,
+    `Total within-cluster sum of squares` = scales::comma(round(total_withinss, 1)),
+    `Average silhouette` = round(average_silhouette, 3),
+    `Smallest cluster` = scales::comma(minimum_cluster_size),
+    `Largest cluster` = scales::comma(maximum_cluster_size)
+  ) %>%
+  render_table(
+    caption = "Selected four-cluster solution"
+  )
+```
+
+## 5.2 Assign each household to a cluster
+
+```{r}
+#| label: assign-final-clusters
+#| message: false
+#| warning: false
+
+final_cluster_assignments <- tibble(
+  household_id =
+    pca_scores_for_clustering$household_id,
+  cluster =
+    factor(final_kmeans$cluster)
+)
+
+customer_clusters <- customer_features %>%
+  left_join(
+    final_cluster_assignments,
+    by = "household_id"
+  )
+
+cluster_assignment_validation <- customer_clusters %>%
+  summarise(
+    rows = n(),
+    unique_households = n_distinct(household_id),
+    missing_cluster_assignments =
+      sum(is.na(cluster)),
+    number_of_clusters =
+      n_distinct(cluster)
+  )
+
+render_table(
+  tibble(
+    check = c(
+      "Customer rows",
+      "Unique households",
+      "Missing cluster assignments",
+      "Number of clusters"
+    ),
+    result = c(
+      scales::comma(cluster_assignment_validation$rows),
+      scales::comma(cluster_assignment_validation$unique_households),
+      scales::comma(cluster_assignment_validation$missing_cluster_assignments),
+      scales::comma(cluster_assignment_validation$number_of_clusters)
+    )
+  ),
+  caption = "Final cluster-assignment validation"
+)
+```
+
+## 5.3 Cluster sizes and return rates
+
+```{r}
+#| label: final-cluster-sizes
+#| message: false
+#| warning: false
+
+final_cluster_sizes <- customer_clusters %>%
+  group_by(cluster) %>%
+  summarise(
+    customers = n(),
+    percent_of_customers =
+      n() / nrow(customer_clusters),
+    returned_customers =
+      sum(retained),
+    nonreturned_customers =
+      sum(retained == 0),
+    return_rate =
+      mean(retained),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    percent_of_customers =
+      round(percent_of_customers, 3),
+    return_rate =
+      round(return_rate, 3)
+  )
+
+final_cluster_sizes %>%
+  transmute(
+    Cluster = cluster,
+    Customers = scales::comma(customers),
+    `Share of customers` = scales::percent(
+      percent_of_customers,
+      accuracy = 0.1
+    ),
+    `Returned customers` = scales::comma(returned_customers),
+    `Non-returned customers` = scales::comma(nonreturned_customers),
+    `Return rate` = scales::percent(return_rate, accuracy = 0.1)
+  ) %>%
+  render_table(
+    caption = "Final cluster sizes and holdout return rates"
+  )
+```
+
+## 5.4 Profile the original customer variables
+
+The clusters were created using PCA scores, but they must be interpreted using the original customer-level variables.
+
+```{r}
+#| label: final-cluster-profiles
+#| message: false
+#| warning: false
+
+cluster_profiles <- customer_clusters %>%
+  group_by(cluster) %>%
+  summarise(
+    customers = n(),
+    percent_of_customers =
+      n() / nrow(customer_clusters),
+
+    median_recency =
+      median(recency, na.rm = TRUE),
+    mean_recency =
+      mean(recency, na.rm = TRUE),
+
+    median_frequency =
+      median(frequency, na.rm = TRUE),
+    mean_frequency =
+      mean(frequency, na.rm = TRUE),
+
+    median_monetary =
+      median(monetary, na.rm = TRUE),
+    mean_monetary =
+      mean(monetary, na.rm = TRUE),
+
+    median_avg_basket =
+      median(avg_basket, na.rm = TRUE),
+    mean_avg_basket =
+      mean(avg_basket, na.rm = TRUE),
+
+    median_product_diversity =
+      median(product_diversity, na.rm = TRUE),
+    mean_product_diversity =
+      mean(product_diversity, na.rm = TRUE),
+
+    median_category_count =
+      median(category_count, na.rm = TRUE),
+    mean_category_count =
+      mean(category_count, na.rm = TRUE),
+
+    median_department_count =
+      median(department_count, na.rm = TRUE),
+    mean_department_count =
+      mean(department_count, na.rm = TRUE),
+
+    coupon_user_rate =
+      mean(coupon_use_count > 0, na.rm = TRUE),
+
+    return_rate =
+      mean(retained, na.rm = TRUE),
+
+    demographic_coverage =
+      mean(has_demographics, na.rm = TRUE),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    percent_of_customers =
+      round(percent_of_customers, 3),
+    coupon_user_rate =
+      round(coupon_user_rate, 3),
+    return_rate =
+      round(return_rate, 3),
+    demographic_coverage =
+      round(demographic_coverage, 3)
+  )
+
+cluster_profiles %>%
+  transmute(
+    Cluster = cluster,
+    Customers = scales::comma(customers),
+    `Share of customers` = scales::percent(
+      percent_of_customers,
+      accuracy = 0.1
+    ),
+    `Median recency (days)` = round(median_recency, 1),
+    `Median frequency` = round(median_frequency, 1),
+    `Median monetary value` = scales::dollar(median_monetary, accuracy = 0.01),
+    `Median basket` = scales::dollar(median_avg_basket, accuracy = 0.01),
+    `Median product diversity` = round(median_product_diversity, 1),
+    `Median category count` = round(median_category_count, 1),
+    `Coupon-user rate` = scales::percent(coupon_user_rate, accuracy = 0.1),
+    `Return rate` = scales::percent(return_rate, accuracy = 0.1),
+    `Demographic coverage` = scales::percent(demographic_coverage, accuracy = 0.1)
+  ) %>%
+  render_table(
+    caption = "Behavioral profiles of the final clusters"
+  )
+```
+
+## 5.5 Visualize clusters using PCA scores
+
+```{r}
+#| label: pca-cluster-plot
+#| fig-cap: "Households plotted using the first two principal components and colored by final cluster."
+#| fig-width: 8
+#| fig-height: 6
+#| out-width: 90%
+#| message: false
+#| warning: false
+
+pca_cluster_plot_data <- pca_scores %>%
+  select(
+    household_id,
+    PC1,
+    PC2
+  ) %>%
+  left_join(
+    final_cluster_assignments,
+    by = "household_id"
+  )
+
+ggplot(
+  pca_cluster_plot_data,
+  aes(
+    x = PC1,
+    y = PC2,
+    color = cluster
+  )
+) +
+  geom_point(
+    alpha = 0.55,
+    size = 1.8
+  ) +
+  labs(
+    x = "Principal component 1",
+    y = "Principal component 2",
+    color = "Cluster",
+    title = "Households grouped by final k-means cluster",
+    subtitle = "Points are colored according to the selected four-cluster solution"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## 5.6 Compare median behavioral profiles
+
+```{r}
+#| label: cluster-profile-comparison
+#| fig-cap: "Median behavioral profiles across the four customer clusters."
+#| fig-width: 9
+#| fig-height: 6
+#| out-width: 95%
+#| message: false
+#| warning: false
+
+profile_plot_data <- customer_clusters %>%
+  group_by(cluster) %>%
+  summarise(
+    Recency = median(recency, na.rm = TRUE),
+    Frequency = median(frequency, na.rm = TRUE),
+    Monetary = median(monetary, na.rm = TRUE),
+    Average_basket = median(avg_basket, na.rm = TRUE),
+    Product_diversity =
+      median(product_diversity, na.rm = TRUE),
+    Category_count =
+      median(category_count, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_longer(
+    cols = -cluster,
+    names_to = "metric",
+    values_to = "value"
+  ) %>%
+  group_by(metric) %>%
+  mutate(
+    standardized_value =
+      as.numeric(scale(value))
+  ) %>%
+  ungroup()
+
+ggplot(
+  profile_plot_data,
+  aes(
+    x = metric,
+    y = standardized_value,
+    fill = cluster
+  )
+) +
+  geom_col(
+    position = "dodge"
+  ) +
+  labs(
+    x = "Customer behavior measure",
+    y = "Standardized median value",
+    fill = "Cluster",
+    title = "Comparison of median behavioral profiles",
+    subtitle = "Values are standardized within each behavioral measure"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    axis.text.x = element_text(
+      angle = 30,
+      hjust = 1
+    ),
+    panel.grid.minor = element_blank()
+  )
+```
+
+# Part 6: From clusters to meaningful business segments
+
+The k-means clusters are mathematical groupings. To make them useful for business decisions, we translate each cluster into a descriptive and actionable customer segment.
+
+The segment names are based primarily on recency, frequency, monetary value, basket size, product breadth, coupon behavior, and return rate. Demographic information is used as supplemental information because it is not available for every household.
+
+## 6.1 Define business segment labels
+
+```{r}
+#| label: define-business-segments
+#| message: false
+#| warning: false
+
+segment_map <- tibble(
+  cluster = factor(
+    c("1", "2", "3", "4"),
+    levels = levels(customer_clusters$cluster)
+  ),
+  segment_label = c(
+    "Occasional Higher-Basket Customers",
+    "Low-Engagement At-Risk Customers",
+    "Promotion-Driven Loyal Customers",
+    "Core Loyal Customers"
+  ),
+  segment_evidence = c(
+    "Moderate spending and frequency, the highest median basket size, and a 78.0% return rate.",
+    "Lowest spending, frequency, product diversity, and return rate, with relatively high recency.",
+    "Highest spending and engagement, broad product activity, 100% coupon usage, and a 96.8% return rate.",
+    "Large, highly engaged group with recent activity, frequent purchases, broad product activity, and very low coupon use."
+  ),
+  likely_behavior = c(
+    "These households make relatively valuable purchases but do not shop frequently.",
+    "These households show limited engagement and may require low-cost reactivation efforts.",
+    "These households appear responsive to promotions and already have strong purchasing engagement.",
+    "These households appear loyal and engaged without depending heavily on coupons."
+  ),
+  marketing_action = c(
+    "Use personalized reminders, cross-selling, and moderate incentives to increase visit frequency.",
+    "Use inexpensive automated reminders and reactivation messages while limiting costly offers.",
+    "Use targeted coupons and personalized promotions, while testing whether discounts create additional purchases.",
+    "Protect the relationship through recognition, relevant recommendations, and early access rather than unnecessary discounts."
+  )
+)
+
+segment_profiles <- cluster_profiles %>%
+  left_join(
+    segment_map,
+    by = "cluster"
+  )
+
+segment_profiles %>%
+  transmute(
+    Cluster = cluster,
+    Segment = segment_label,
+    Customers = scales::comma(customers),
+    `Share of customers` = scales::percent(
+      percent_of_customers,
+      accuracy = 0.1
+    ),
+    `Median recency (days)` = round(median_recency, 1),
+    `Median frequency` = round(median_frequency, 1),
+    `Median monetary value` = scales::dollar(median_monetary, accuracy = 0.01),
+    `Median basket` = scales::dollar(median_avg_basket, accuracy = 0.01),
+    `Return rate` = scales::percent(return_rate, accuracy = 0.1)
+  ) %>%
+  render_table(
+    caption = "Customer segment summary"
+  )
+
+segment_profiles %>%
+  transmute(
+    Segment = segment_label,
+    Evidence = segment_evidence,
+    `Likely behavior` = likely_behavior,
+    `Marketing action` = marketing_action
+  ) %>%
+  render_table(
+    caption = "Evidence and proposed action for each segment"
+  )
+```
+
+## 6.2 Segment return rates
+
+```{r}
+#| label: segment-return-rates
+#| fig-cap: "Holdout-period return rates for the proposed customer segments."
+#| fig-width: 8
+#| fig-height: 5
+#| out-width: 90%
+#| message: false
+#| warning: false
+
+segment_return_plot_data <- segment_profiles %>%
+  mutate(
+    segment_label = forcats::fct_reorder(
+      segment_label,
+      return_rate
+    )
+  )
+
+ggplot(
+  segment_return_plot_data,
+  aes(
+    x = segment_label,
+    y = return_rate,
+    fill = segment_label
+  )
+) +
+  geom_col(
+    show.legend = FALSE,
+    width = 0.7
+  ) +
+  geom_text(
+    aes(
+      label = scales::percent(
+        return_rate,
+        accuracy = 0.1
+      )
+    ),
+    hjust = -0.1,
+    size = 4
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    labels = scales::percent_format(accuracy = 1),
+    limits = c(0, 1),
+    expand = expansion(mult = c(0, 0.12))
+  ) +
+  labs(
+    x = NULL,
+    y = "Holdout-period return rate",
+    title = "Customer return rates by business segment"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## 6.3 Segment interpretation
+
+### Occasional Higher-Basket Customers
+
+Cluster 1 contains 18.1% of households. These customers have moderate spending and purchasing frequency, but they have the highest median basket size at approximately \$7.27. Their 78.0% return rate suggests that they are more engaged than the low-engagement group but do not shop as consistently as the loyal groups.
+
+The main opportunity is to increase purchase frequency through personalized reminders, cross-selling, and moderate targeted incentives.
+
+### Low-Engagement At-Risk Customers
+
+Cluster 2 contains 27.0% of households. These customers have the lowest median frequency, monetary value, product diversity, category count, and return rate. Their median recency is also relatively high, indicating less recent activity.
+
+This group should receive low-cost reactivation efforts rather than expensive marketing. The company should test reminders and simple personalized messages before offering substantial discounts.
+
+### Promotion-Driven Loyal Customers
+
+Cluster 3 contains 14.9% of households. These customers have the highest median monetary value, frequency, product diversity, category breadth, and return rate. All households in this cluster used a coupon or coupon match during the feature period.
+
+These customers appear highly engaged and promotion-responsive. The company should use targeted promotions and personalized coupons, but it should test whether those offers create additional purchases rather than simply subsidizing purchases that would have occurred anyway.
+
+### Core Loyal Customers
+
+Cluster 4 is the largest group, containing 39.9% of households. These customers purchase frequently, have recent activity, purchase across many products and categories, and have a 95.2% return rate. Their coupon usage is very low.
+
+This group should be protected through loyalty recognition, relevant recommendations, early access, and convenient communication. Because they are already highly likely to return, the company should avoid spending heavily on unnecessary discounts.
+
+# Part 7: Logistic regression for future return
+
+The logistic regression models estimate the probability that a household returns during the holdout period. The models only use information from the feature period.
+
+We will compare original behavioral variables, PCA scores, and PCA scores combined with cluster membership.
+
+## 7.1 Prepare the modeling data
+
+```{r}
+#| label: prepare-model-data
+#| message: false
+#| warning: false
+
+model_data <- customer_clusters %>%
+  left_join(
+    pca_scores %>%
+      select(
+        household_id,
+        PC1,
+        PC2,
+        PC3
+      ),
+    by = "household_id"
+  ) %>%
+  mutate(
+    across(
+      all_of(pca_variables),
+      ~ log1p(pmax(.x, 0))
+    ),
+    retained_factor = factor(
+      retained,
+      levels = c(0, 1),
+      labels = c("No", "Yes")
+    ),
+    cluster = factor(cluster)
+  ) %>%
+  select(
+    household_id,
+    retained,
+    retained_factor,
+    cluster,
+    all_of(pca_variables),
+    PC1,
+    PC2,
+    PC3
+  )
+
+model_input_validation <- model_data %>%
+  summarise(
+    rows = n(),
+    unique_households =
+      n_distinct(household_id),
+    missing_outcomes =
+      sum(is.na(retained)),
+    missing_behavioral_values =
+      sum(is.na(across(all_of(pca_variables)))),
+    missing_pca_values =
+      sum(is.na(across(c(PC1, PC2, PC3)))),
+    missing_clusters =
+      sum(is.na(cluster))
+  )
+
+render_table(
+  tibble(
+    check = c(
+      "Model rows",
+      "Unique households",
+      "Missing outcomes",
+      "Missing behavioral values",
+      "Missing PCA values",
+      "Missing cluster assignments"
+    ),
+    result = c(
+      scales::comma(model_input_validation$rows),
+      scales::comma(model_input_validation$unique_households),
+      scales::comma(model_input_validation$missing_outcomes),
+      scales::comma(model_input_validation$missing_behavioral_values),
+      scales::comma(model_input_validation$missing_pca_values),
+      scales::comma(model_input_validation$missing_clusters)
+    )
+  ),
+  caption = "Modeling-data validation"
+)
+```
+
+## 7.2 Create training and testing data
+
+```{r}
+#| label: split-model-data
+#| message: false
+#| warning: false
+
+set.seed(6424)
+
+data_split <- initial_split(
+  model_data,
+  prop = 0.75,
+  strata = retained_factor
+)
+
+train_data <- training(data_split)
+test_data <- testing(data_split)
+
+split_summary <- tibble(
+  dataset = c("Training", "Testing"),
+  households = c(
+    nrow(train_data),
+    nrow(test_data)
+  ),
+  return_rate = c(
+    mean(train_data$retained),
+    mean(test_data$retained)
+  )
+) %>%
+  mutate(
+    return_rate = round(return_rate, 3)
+  )
+
+split_summary %>%
+  transmute(
+    Dataset = dataset,
+    Households = scales::comma(households),
+    `Return rate` = scales::percent(return_rate, accuracy = 0.1)
+  ) %>%
+  render_table(
+    caption = "Training and testing data split"
+  )
+```
+
+## 7.3 Fit three logistic regression models
+
+```{r}
+#| label: fit-logistic-models
+#| message: false
+#| warning: false
+
+behavior_formula <- reformulate(
+  termlabels = pca_variables,
+  response = "retained"
+)
+
+behavior_model <- glm(
+  behavior_formula,
+  data = train_data,
+  family = binomial()
+)
+
+pca_model <- glm(
+  retained ~ PC1 + PC2 + PC3,
+  data = train_data,
+  family = binomial()
+)
+
+pca_cluster_model <- glm(
+  retained ~ PC1 + PC2 + PC3 + cluster,
+  data = train_data,
+  family = binomial()
+)
+
+model_fit_summary <- tibble(
+  model = c(
+    "Behavioral features",
+    "PCA scores",
+    "PCA scores plus cluster"
+  ),
+  AIC = c(
+    AIC(behavior_model),
+    AIC(pca_model),
+    AIC(pca_cluster_model)
+  ),
+  null_deviance = c(
+    behavior_model$null.deviance,
+    pca_model$null.deviance,
+    pca_cluster_model$null.deviance
+  ),
+  residual_deviance = c(
+    behavior_model$deviance,
+    pca_model$deviance,
+    pca_cluster_model$deviance
+  )
+)
+
+model_fit_summary %>%
+  transmute(
+    Model = model,
+    AIC = round(AIC, 1),
+    `Null deviance` = round(null_deviance, 1),
+    `Residual deviance` = round(residual_deviance, 1)
+  ) %>%
+  render_table(
+    caption = "Logistic regression model comparison"
+  )
+```
+
+## 7.4 Examine multicollinearity
+
+The original behavioral variables may be correlated with one another. We calculate variance inflation factors to evaluate this issue.
+
+```{r}
+#| label: calculate-vif
+#| message: false
+#| warning: false
+
+vif_results <- purrr::map_dfr(
+  pca_variables,
+  function(variable) {
+    other_variables <- setdiff(
+      pca_variables,
+      variable
+    )
+
+    vif_formula <- reformulate(
+      termlabels = other_variables,
+      response = variable
+    )
+
+    r_squared <- summary(
+      lm(
+        vif_formula,
+        data = train_data
+      )
+    )$r.squared
+
+    tibble(
+      variable = variable,
+      VIF = 1 / (1 - r_squared)
+    )
+  }
+)
+
+vif_results %>%
+  arrange(desc(VIF)) %>%
+  transmute(
+    Variable = variable,
+    VIF = round(VIF, 2)
+  ) %>%
+  render_table(
+    caption = "Variance inflation factors for the behavioral-feature model"
+  )
+```
+
+```{r}
+#| label: pca-correlation-check
+#| message: false
+#| warning: false
+
+pca_correlations <- train_data %>%
+  select(PC1, PC2, PC3) %>%
+  cor()
+
+as.data.frame(pca_correlations) %>%
+  tibble::rownames_to_column("Component") %>%
+  mutate(
+    across(
+      -Component,
+      ~ round(.x, 3)
+    )
+  ) %>%
+  render_table(
+    caption = "Correlation matrix for the first three PCA scores"
+  )
+```
+
+## 7.5 Generate predictions on held-out data
+
+```{r}
+#| label: heldout-predictions
+#| message: false
+#| warning: false
+#| include: false
+
+test_predictions <- test_data %>%
+  select(
+    household_id,
+    retained,
+    retained_factor,
+    cluster
+  ) %>%
+  mutate(
+    behavioral_probability =
+      predict(
+        behavior_model,
+        newdata = test_data,
+        type = "response"
+      ),
+    pca_probability =
+      predict(
+        pca_model,
+        newdata = test_data,
+        type = "response"
+      ),
+    pca_cluster_probability =
+      predict(
+        pca_cluster_model,
+        newdata = test_data,
+        type = "response"
+      )
+  )
+
+test_predictions %>%
+  slice_head(n = 10) %>%
+  print(width = Inf)
+```
+
+## 7.6 Evaluate model performance
+
+We use a probability cutoff of 0.50 for classification. Because the outcome is imbalanced, we report several metrics instead of relying only on accuracy.
+
+```{r}
+#| label: evaluate-logistic-models
+#| message: false
+#| warning: false
+
+evaluate_predictions <- function(
+  truth,
+  probability,
+  model_name,
+  cutoff = 0.50
+) {
+  predicted_class <- factor(
+    if_else(
+      probability >= cutoff,
+      "Yes",
+      "No"
+    ),
+    levels = c("No", "Yes")
+  )
+
+  true_positive <- sum(
+    truth == "Yes" &
+      predicted_class == "Yes"
+  )
+
+  true_negative <- sum(
+    truth == "No" &
+      predicted_class == "No"
+  )
+
+  false_positive <- sum(
+    truth == "No" &
+      predicted_class == "Yes"
+  )
+
+  false_negative <- sum(
+    truth == "Yes" &
+      predicted_class == "No"
+  )
+
+  safe_ratio <- function(
+    numerator,
+    denominator
+  ) {
+    if (denominator == 0) {
+      return(NA_real_)
+    }
+
+    numerator / denominator
+  }
+
+  tibble(
+    model = model_name,
+    cutoff = cutoff,
+    accuracy = safe_ratio(
+      true_positive + true_negative,
+      length(truth)
+    ),
+    sensitivity = safe_ratio(
+      true_positive,
+      true_positive + false_negative
+    ),
+    specificity = safe_ratio(
+      true_negative,
+      true_negative + false_positive
+    ),
+    precision = safe_ratio(
+      true_positive,
+      true_positive + false_positive
+    ),
+    roc_auc = yardstick::roc_auc_vec(
+      truth = truth,
+      estimate = probability,
+      event_level = "second"
+    ),
+    brier_score = mean(
+      (
+        as.numeric(truth == "Yes") -
+          probability
+      )^2
+    )
+  )
+}
+
+model_evaluation <- bind_rows(
+  evaluate_predictions(
+    test_predictions$retained_factor,
+    test_predictions$behavioral_probability,
+    "Behavioral features"
+  ),
+  evaluate_predictions(
+    test_predictions$retained_factor,
+    test_predictions$pca_probability,
+    "PCA scores"
+  ),
+  evaluate_predictions(
+    test_predictions$retained_factor,
+    test_predictions$pca_cluster_probability,
+    "PCA scores plus cluster"
+  )
+) %>%
+  mutate(
+    across(
+      where(is.numeric),
+      ~ round(.x, 3)
+    )
+  )
+
+model_evaluation %>%
+  transmute(
+    Model = model,
+    Cutoff = cutoff,
+    Accuracy = scales::percent(accuracy, accuracy = 0.1),
+    Sensitivity = scales::percent(sensitivity, accuracy = 0.1),
+    Specificity = scales::percent(specificity, accuracy = 0.1),
+    Precision = scales::percent(precision, accuracy = 0.1),
+    `ROC-AUC` = round(roc_auc, 3),
+    `Brier score` = round(brier_score, 3)
+  ) %>%
+  render_table(
+    caption = "Held-out logistic regression performance"
+  )
+```
+
+## 7.7 Confusion matrices
+
+```{r}
+#| label: logistic-confusion-matrices
+#| message: false
+#| warning: false
+
+create_confusion_matrix <- function(
+  truth,
+  probability,
+  model_name,
+  cutoff = 0.50
+) {
+  predicted_class <- factor(
+    if_else(
+      probability >= cutoff,
+      "Yes",
+      "No"
+    ),
+    levels = c("No", "Yes")
+  )
+
+  as_tibble(
+    as.data.frame(
+      table(
+        Actual = truth,
+        Predicted = predicted_class
+      )
+    )
+  ) %>%
+    rename(count = Freq) %>%
+    mutate(model = model_name) %>%
+    select(
+      model,
+      Actual,
+      Predicted,
+      count
+    )
+}
+
+confusion_matrices <- bind_rows(
+  create_confusion_matrix(
+    test_predictions$retained_factor,
+    test_predictions$behavioral_probability,
+    "Behavioral features"
+  ),
+  create_confusion_matrix(
+    test_predictions$retained_factor,
+    test_predictions$pca_probability,
+    "PCA scores"
+  ),
+  create_confusion_matrix(
+    test_predictions$retained_factor,
+    test_predictions$pca_cluster_probability,
+    "PCA scores plus cluster"
+  )
+)
+
+confusion_matrices %>%
+  transmute(
+    Model = model,
+    Actual,
+    Predicted,
+    Count = scales::comma(count)
+  ) %>%
+  render_table(
+    caption = "Held-out confusion matrices at a 0.50 cutoff"
+  )
+```
+
+## 7.8 Calibration plot
+
+A calibration plot compares predicted return probabilities with actual return rates. A well-calibrated model should follow the diagonal reference line.
+
+```{r}
+#| label: logistic-calibration
+#| fig-cap: "Calibration of held-out return probabilities across logistic regression models."
+#| fig-width: 8
+#| fig-height: 6
+#| out-width: 90%
+#| message: false
+#| warning: false
+
+calibration_data <- test_predictions %>%
+  select(
+    retained,
+    behavioral_probability,
+    pca_probability,
+    pca_cluster_probability
+  ) %>%
+  pivot_longer(
+    cols = -retained,
+    names_to = "model",
+    values_to = "predicted_probability"
+  ) %>%
+  group_by(model) %>%
+  mutate(
+    probability_decile = ntile(
+      predicted_probability,
+      10
+    )
+  ) %>%
+  group_by(
+    model,
+    probability_decile
+  ) %>%
+  summarise(
+    mean_predicted_probability =
+      mean(predicted_probability),
+    observed_return_rate =
+      mean(retained),
+    households = n(),
+    .groups = "drop"
+  )
+
+ggplot(
+  calibration_data,
+  aes(
+    x = mean_predicted_probability,
+    y = observed_return_rate,
+    color = model
+  )
+) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed",
+    color = "gray45"
+  ) +
+  geom_line(
+    linewidth = 1
+  ) +
+  geom_point(
+    size = 2.5
+  ) +
+  scale_x_continuous(
+    limits = c(0, 1),
+    labels = scales::percent_format(accuracy = 1)
+  ) +
+  scale_y_continuous(
+    limits = c(0, 1),
+    labels = scales::percent_format(accuracy = 1)
+  ) +
+  labs(
+    x = "Mean predicted return probability",
+    y = "Observed return rate",
+    color = "Model",
+    title = "Calibration of held-out predictions"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## 7.9 Evaluate the PCA-plus-cluster model across segments
+
+```{r}
+#| label: segment-model-performance
+#| message: false
+#| warning: false
+
+segment_model_performance <- test_predictions %>%
+  left_join(
+    segment_map,
+    by = "cluster"
+  ) %>%
+  mutate(
+    pca_cluster_class = factor(
+      if_else(
+        pca_cluster_probability >= 0.50,
+        "Yes",
+        "No"
+      ),
+      levels = c("No", "Yes")
+    )
+  ) %>%
+  group_by(segment_label) %>%
+  summarise(
+    households = n(),
+    actual_return_rate =
+      mean(retained),
+    predicted_return_rate =
+      mean(pca_cluster_probability),
+    sensitivity = {
+      true_positive <- sum(
+        retained_factor == "Yes" &
+          pca_cluster_class == "Yes"
+      )
+
+      false_negative <- sum(
+        retained_factor == "Yes" &
+          pca_cluster_class == "No"
+      )
+
+      if (
+        true_positive + false_negative == 0
+      ) {
+        NA_real_
+      } else {
+        true_positive /
+          (true_positive + false_negative)
+      }
+    },
+    specificity = {
+      true_negative <- sum(
+        retained_factor == "No" &
+          pca_cluster_class == "No"
+      )
+
+      false_positive <- sum(
+        retained_factor == "No" &
+          pca_cluster_class == "Yes"
+      )
+
+      if (
+        true_negative + false_positive == 0
+      ) {
+        NA_real_
+      } else {
+        true_negative /
+          (true_negative + false_positive)
+      }
+    },
+    .groups = "drop"
+  ) %>%
+  mutate(
+    across(
+      where(is.numeric),
+      ~ round(.x, 3)
+    )
+  )
+
+segment_model_performance %>%
+  transmute(
+    Segment = segment_label,
+    Households = scales::comma(households),
+    `Actual return rate` = scales::percent(actual_return_rate, accuracy = 0.1),
+    `Predicted return rate` = scales::percent(predicted_return_rate, accuracy = 0.1),
+    Sensitivity = scales::percent(sensitivity, accuracy = 0.1),
+    Specificity = scales::percent(specificity, accuracy = 0.1)
+  ) %>%
+  render_table(
+    caption = "PCA-plus-cluster model performance by segment"
+  )
+```
+
+## 7.10 Model interpretation and probability cutoff
+
+The behavioral-feature model achieved the highest ROC-AUC at 0.839. However, its extremely high VIF values indicate severe multicollinearity among variables such as monetary value, frequency, product diversity, and category count.
+
+The PCA model performed almost as well, with a ROC-AUC of 0.833, while its principal components were nearly uncorrelated. Therefore, the PCA model provides a more stable basis for interpreting customer-return probabilities, even though its predictive performance is slightly lower.
+
+Adding cluster membership did not improve the model because the PCA-plus-cluster model had a lower ROC-AUC of 0.830. This suggests that the cluster labels summarize customer structure but do not add much predictive information beyond the PCA scores.
+
+At the default probability cutoff of 0.50, the PCA model has high sensitivity but low specificity. This occurs because 85.7% of households returned during the holdout period, so many households receive relatively high predicted probabilities. For marketing purposes, predicted probabilities should therefore be used as a ranking tool rather than as a simple yes-or-no classification. If the company wants a stricter high-confidence audience, the 0.80 cutoff identifies 451 of the 582 test households as predicted returners, with 92.9% precision, 84.0% sensitivity, and 61.4% specificity. That cutoff is useful for prioritization tiers, not as a universal definition of who should or should not receive marketing.
+
+```{r}
+#| label: probability-cutoff-analysis
+#| message: false
+#| warning: false
+
+cutoff_values <- c(
+  0.50,
+  0.60,
+  0.70,
+  0.80,
+  0.90
+)
+
+cutoff_results <- purrr::map_dfr(
+  cutoff_values,
+  function(cutoff) {
+    truth <- test_predictions$retained_factor
+
+    predicted_class <- factor(
+      if_else(
+        test_predictions$pca_probability >= cutoff,
+        "Yes",
+        "No"
+      ),
+      levels = c("No", "Yes")
+    )
+
+    true_positive <- sum(
+      truth == "Yes" &
+        predicted_class == "Yes"
+    )
+
+    true_negative <- sum(
+      truth == "No" &
+        predicted_class == "No"
+    )
+
+    false_positive <- sum(
+      truth == "No" &
+        predicted_class == "Yes"
+    )
+
+    false_negative <- sum(
+      truth == "Yes" &
+        predicted_class == "No"
+    )
+
+    safe_ratio <- function(
+      numerator,
+      denominator
+    ) {
+      if (denominator == 0) {
+        return(NA_real_)
+      }
+
+      numerator / denominator
+    }
+
+    tibble(
+      cutoff = cutoff,
+      predicted_returners =
+        sum(predicted_class == "Yes"),
+      predicted_nonreturners =
+        sum(predicted_class == "No"),
+      sensitivity = safe_ratio(
+        true_positive,
+        true_positive + false_negative
+      ),
+      specificity = safe_ratio(
+        true_negative,
+        true_negative + false_positive
+      ),
+      precision = safe_ratio(
+        true_positive,
+        true_positive + false_positive
+      )
+    )
+  }
+)
+
+cutoff_results %>%
+  transmute(
+    Cutoff = scales::percent(cutoff, accuracy = 1),
+    `Predicted returners` = scales::comma(predicted_returners),
+    `Predicted non-returners` = scales::comma(predicted_nonreturners),
+    Sensitivity = scales::percent(sensitivity, accuracy = 0.1),
+    Specificity = scales::percent(specificity, accuracy = 0.1),
+    Precision = scales::percent(precision, accuracy = 0.1)
+  ) %>%
+  render_table(
+    caption = "PCA probability cutoff tradeoffs"
+  )
+```
+
+```{r}
+#| label: cutoff-tradeoff-plot
+#| fig-cap: "Sensitivity and specificity across probability cutoffs for the PCA model."
+#| fig-width: 8
+#| fig-height: 5
+#| out-width: 90%
+#| message: false
+#| warning: false
+
+cutoff_plot_data <- cutoff_results %>%
+  select(
+    cutoff,
+    sensitivity,
+    specificity
+  ) %>%
+  pivot_longer(
+    cols = c(sensitivity, specificity),
+    names_to = "metric",
+    values_to = "value"
+  )
+
+ggplot(
+  cutoff_plot_data,
+  aes(
+    x = cutoff,
+    y = value,
+    color = metric
+  )
+) +
+  geom_line(
+    linewidth = 1
+  ) +
+  geom_point(
+    size = 3
+  ) +
+  scale_x_continuous(
+    breaks = cutoff_values
+  ) +
+  scale_y_continuous(
+    limits = c(0, 1),
+    labels = scales::percent_format(accuracy = 1)
+  ) +
+  labs(
+    x = "Probability cutoff",
+    y = "Metric value",
+    color = "Metric",
+    title = "Tradeoff between sensitivity and specificity"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## 7.11 Generate final predicted probabilities
+
+The PCA model will be used as the primary probability-ranking model because it provides nearly the same predictive performance as the original behavioral model while avoiding severe multicollinearity.
+
+```{r}
+#| label: final-customer-probabilities
+#| message: false
+#| warning: false
+
+customer_predictions <- model_data %>%
+  select(
+    household_id,
+    retained,
+    cluster
+  ) %>%
+  mutate(
+    predicted_return_probability =
+      predict(
+        pca_model,
+        newdata = model_data,
+        type = "response"
+      )
+  ) %>%
+  left_join(
+    segment_map,
+    by = "cluster"
+  )
+
+customer_predictions %>%
+  summarise(
+    customers = n(),
+    minimum_probability =
+      min(predicted_return_probability),
+    median_probability =
+      median(predicted_return_probability),
+    mean_probability =
+      mean(predicted_return_probability),
+    maximum_probability =
+      max(predicted_return_probability)
+  ) %>%
+  transmute(
+    Customers = scales::comma(customers),
+    `Minimum probability` = scales::percent(minimum_probability, accuracy = 0.1),
+    `Median probability` = scales::percent(median_probability, accuracy = 0.1),
+    `Mean probability` = scales::percent(mean_probability, accuracy = 0.1),
+    `Maximum probability` = scales::percent(maximum_probability, accuracy = 0.1)
+  ) %>%
+  render_table(
+    caption = "Final probability-ranking summary"
+  )
+```
+
+# Part 8: Marketing strategy and \$1 million budget allocation
+
+The company has a fixed marketing budget of \$1,000,000. The budget should not be divided equally because the customer segments differ in value, return likelihood, growth opportunity, and likely responsiveness to marketing.
+
+The allocation will balance three objectives:
+
+1.  Protect valuable customer relationships.
+2.  Increase engagement among customers with growth potential.
+3.  Limit expensive marketing toward low-value customers who are unlikely to respond.
+
+## 8.1 Refit the selected model using all households
+
+The testing data was used to evaluate the model. After evaluation, we refit the selected PCA model using all available households so the final marketing probabilities use the complete dataset.
+
+```{r}
+#| label: refit-final-model
+#| message: false
+#| warning: false
+
+final_pca_model_all_data <- glm(
+  retained ~ PC1 + PC2 + PC3,
+  data = model_data,
+  family = binomial()
+)
+
+final_customer_predictions <- customer_clusters %>%
+  select(
+    household_id,
+    retained,
+    cluster,
+    recency,
+    frequency,
+    monetary,
+    avg_basket,
+    product_diversity,
+    category_count,
+    department_count,
+    coupon_use_count
+  ) %>%
+  mutate(
+    predicted_return_probability =
+      predict(
+        final_pca_model_all_data,
+        newdata = model_data,
+        type = "response"
+      )
+  ) %>%
+  left_join(
+    segment_map,
+    by = "cluster"
+  )
+```
+
+## 8.2 Summarize final segment evidence
+
+```{r}
+#| label: final-segment-summary
+#| message: false
+#| warning: false
+
+final_segment_summary <- final_customer_predictions %>%
+  group_by(segment_label) %>%
+  summarise(
+    customers = n(),
+    percent_of_customers =
+      n() / nrow(final_customer_predictions),
+    predicted_return_rate =
+      mean(predicted_return_probability),
+    actual_return_rate =
+      mean(retained),
+    median_monetary =
+      median(monetary, na.rm = TRUE),
+    total_feature_period_monetary =
+      sum(monetary, na.rm = TRUE),
+    median_recency =
+      median(recency, na.rm = TRUE),
+    median_frequency =
+      median(frequency, na.rm = TRUE),
+    median_avg_basket =
+      median(avg_basket, na.rm = TRUE),
+    median_product_diversity =
+      median(product_diversity, na.rm = TRUE),
+    coupon_user_rate =
+      mean(coupon_use_count > 0, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+final_segment_summary %>%
+  transmute(
+    Segment = segment_label,
+    Customers = scales::comma(customers),
+    `Share of customers` = scales::percent(
+      percent_of_customers,
+      accuracy = 0.1
+    ),
+    `Predicted return rate` = scales::percent(
+      predicted_return_rate,
+      accuracy = 0.1
+    ),
+    `Actual return rate` = scales::percent(
+      actual_return_rate,
+      accuracy = 0.1
+    ),
+    `Median monetary value` = scales::dollar(
+      median_monetary,
+      accuracy = 0.01
+    ),
+    `Total feature-period spending` = scales::dollar(
+      total_feature_period_monetary,
+      accuracy = 1
+    ),
+    `Median recency (days)` = round(median_recency, 1),
+    `Median frequency` = round(median_frequency, 1),
+    `Median basket` = scales::dollar(median_avg_basket, accuracy = 0.01),
+    `Coupon-user rate` = scales::percent(coupon_user_rate, accuracy = 0.1)
+  ) %>%
+  render_table(
+    caption = "Evidence used for the final marketing allocation"
+  )
+```
+
+## 8.3 Define the proposed budget allocation
+
+The proposed allocation gives the largest share to occasional higher-basket customers because they have meaningful value but substantially more room to increase purchase frequency. Core loyal and promotion-driven loyal customers receive funding to protect and strengthen profitable relationships, but they do not receive the largest allocations because they already have high return rates.
+
+```{r}
+#| label: define-budget-plan
+#| message: false
+#| warning: false
+
+marketing_budget <- 1000000
+
+budget_plan <- tibble(
+  segment_label = c(
+    "Occasional Higher-Basket Customers",
+    "Low-Engagement At-Risk Customers",
+    "Promotion-Driven Loyal Customers",
+    "Core Loyal Customers"
+  ),
+  marketing_action = c(
+    "Personalized reminders, cross-selling, and moderate targeted incentives.",
+    "Low-cost automated reminders and reactivation messages.",
+    "Targeted coupons and personalized promotions with offer testing.",
+    "Loyalty recognition, relevant recommendations, and early access."
+  ),
+  allocation = c(
+    400000,
+    150000,
+    200000,
+    250000
+  ),
+  justification = c(
+    "This group has meaningful basket value but lower frequency and return rates, creating room for growth.",
+    "This group has the lowest value and return rate, so spending should be limited to inexpensive reactivation.",
+    "This group has very high value and engagement but appears promotion-responsive, supporting targeted rather than universal offers.",
+    "This large, highly loyal group should be protected, but expensive discounts are unnecessary because return rates are already high."
+  )
+)
+```
+
+## 8.4 Required marketing allocation table
+
+```{r}
+#| label: marketing-allocation-table
+#| message: false
+#| warning: false
+
+segment_order <- c(
+  "Occasional Higher-Basket Customers",
+  "Low-Engagement At-Risk Customers",
+  "Promotion-Driven Loyal Customers",
+  "Core Loyal Customers"
+)
+
+budget_table <- final_segment_summary %>%
+  left_join(
+    budget_plan,
+    by = "segment_label"
+  ) %>%
+  mutate(
+    segment_label = factor(
+      segment_label,
+      levels = segment_order
+    ),
+    percent_of_budget =
+      allocation / marketing_budget,
+    value_measure =
+      median_monetary
+  ) %>%
+  arrange(segment_label) %>%
+  mutate(
+    segment_label = as.character(segment_label)
+  ) %>%
+  select(
+    segment_label,
+    customers,
+    predicted_return_rate,
+    value_measure,
+    marketing_action,
+    allocation,
+    percent_of_budget,
+    justification
+  )
+
+budget_total_row <- tibble(
+  segment_label = "Total",
+  customers = sum(budget_table$customers),
+  predicted_return_rate =
+    weighted.mean(
+      budget_table$predicted_return_rate,
+      budget_table$customers
+    ),
+  value_measure = NA_real_,
+  marketing_action = "Total marketing budget",
+  allocation = sum(budget_table$allocation),
+  percent_of_budget =
+    sum(budget_table$percent_of_budget),
+  justification = "All proposed allocations combined."
+)
+
+budget_table_with_total <- bind_rows(
+  budget_table,
+  budget_total_row
+) %>%
+  mutate(
+    predicted_return_rate =
+      round(predicted_return_rate, 3),
+    value_measure =
+      round(value_measure, 2),
+    percent_of_budget =
+      round(percent_of_budget, 3)
+  )
+
+budget_table_with_total %>%
+  transmute(
+    Segment = segment_label,
+    Customers = scales::comma(customers),
+    `Predicted return rate` = scales::percent(
+      predicted_return_rate,
+      accuracy = 0.1
+    ),
+    `Value measure (median monetary)` = if_else(
+      is.na(value_measure),
+      "—",
+      scales::dollar(
+        value_measure,
+        accuracy = 0.01
+      )
+    ),
+    `Marketing action` = marketing_action,
+    Allocation = scales::dollar(
+      allocation,
+      accuracy = 1
+    ),
+    `Percent of budget` = scales::percent(
+      percent_of_budget,
+      accuracy = 0.1
+    ),
+    Justification = justification
+  ) %>%
+  render_table(
+    caption = "Required $1 million marketing allocation"
+  )
+```
